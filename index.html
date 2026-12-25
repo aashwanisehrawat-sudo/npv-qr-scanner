@@ -1,0 +1,477 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport"
+        content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#17483e">
+
+  <title>NPV Live QR Scanner</title>
+
+  <script src="https://cdn.jsdelivr.net/npm/html5-qrcode@2.3.8/html5-qrcode.min.js"></script>
+
+  <style>
+    * {
+      box-sizing: border-box;
+    }
+
+    body {
+      margin: 0;
+      font-family: Arial, sans-serif;
+      background: #101d17;
+      color: white;
+      text-align: center;
+    }
+
+    header {
+      background: #17483e;
+      padding: 17px;
+      font-size: 19px;
+      font-weight: bold;
+    }
+
+    .container {
+      width: 100%;
+      max-width: 480px;
+      margin: auto;
+      padding: 18px;
+    }
+
+    h2 {
+      margin: 12px 0;
+    }
+
+    p {
+      line-height: 1.5;
+      color: #c4d9cd;
+    }
+
+    #reader {
+      width: 100%;
+      overflow: hidden;
+      border-radius: 18px;
+      min-height: 230px;
+      background: #060c08;
+      border: 2px solid #406c54;
+    }
+
+    #reader video {
+      border-radius: 14px;
+      object-fit: cover;
+    }
+
+    .status {
+      padding: 15px;
+      color: #b4f1c7;
+      font-size: 16px;
+      font-weight: bold;
+    }
+
+    button {
+      border: none;
+      border-radius: 12px;
+      padding: 14px 18px;
+      background: #e2f4e8;
+      color: #17483e;
+      font-weight: bold;
+      font-size: 15px;
+      width: 100%;
+      margin-top: 10px;
+      cursor: pointer;
+    }
+
+    button[hidden] {
+      display: none;
+    }
+
+    button.secondary {
+      background: transparent;
+      border: 1px solid #8ba99a;
+      color: white;
+    }
+
+    #result {
+      display: none;
+      background: #203e2e;
+      padding: 25px 15px;
+      border-radius: 18px;
+      margin-top: 15px;
+    }
+
+    #bookCode {
+      font-size: 34px;
+      letter-spacing: 5px;
+      font-weight: bold;
+      color: #b4f1c7;
+    }
+
+    .check {
+      font-size: 42px;
+      color: #b4f1c7;
+      margin-bottom: 10px;
+    }
+
+    small {
+      color: #a9c5b6;
+    }
+  </style>
+</head>
+
+<body>
+
+<header>📚 NPV Library — Live Scanner</header>
+
+<div class="container">
+
+  <h2>Scan Book QR Code</h2>
+
+  <p>
+    किताब का QR Code कैमरे के Square Frame में रखें।
+  </p>
+
+  <div id="reader"></div>
+
+  <div id="status" class="status">
+    Starting camera...
+  </div>
+
+  <button id="startButton" onclick="startCamera()" hidden>
+    Start Camera
+  </button>
+
+  <button id="torchButton" onclick="toggleTorch()" hidden>
+    🔦 Turn Torch ON
+  </button>
+
+  <button class="secondary" onclick="cancelScanner()">
+    Cancel / Back
+  </button>
+
+  <div id="result">
+    <div class="check">✓</div>
+    <h2>QR Code Detected</h2>
+
+    <div id="bookCode"></div>
+
+    <p id="returnStatus">Returning to Library App...</p>
+
+    <button onclick="copyCode()">
+      Copy Book Code
+    </button>
+
+    <button class="secondary" onclick="closeScanner()">
+      Return to Library App
+    </button>
+  </div>
+
+  <p>
+    <small>
+      No camera photos are stored or uploaded.
+    </small>
+  </p>
+
+</div>
+
+<script>
+
+  const params = new URLSearchParams(
+    location.hash.substring(1)
+  );
+
+  const nonce = params.get('nonce') || '';
+  const parentOrigin = params.get('origin') || '';
+
+  let scanner = null;
+  let detected = false;
+  let starting = false;
+  let resultCode = '';
+  let torch = false;
+
+  function validParent() {
+    try {
+      const url = new URL(parentOrigin);
+
+      return (
+        url.protocol === 'https:' &&
+        url.origin === parentOrigin &&
+        (
+          url.hostname === 'script.google.com' ||
+          url.hostname.endsWith('.googleusercontent.com')
+        ) &&
+        /^[a-f0-9]{32}$/.test(nonce)
+      );
+    } catch (error) {
+      return false;
+    }
+  }
+
+  function setStatus(text) {
+    document.getElementById('status').textContent = text;
+  }
+
+  async function startCamera() {
+    if (starting || detected) return;
+
+    starting = true;
+
+    document.getElementById('startButton').hidden = true;
+
+    setStatus('Starting rear camera...');
+
+    if (typeof Html5Qrcode === 'undefined' ||
+        !navigator.mediaDevices?.getUserMedia) {
+
+      setStatus('Camera unavailable. Use a supported mobile browser.');
+
+      document.getElementById('startButton').hidden = false;
+      starting = false;
+      return;
+    }
+
+    try {
+
+      if (scanner) {
+        try {
+          await scanner.stop();
+        } catch (error) {}
+
+        try {
+          scanner.clear();
+        } catch (error) {}
+      }
+
+      scanner = new Html5Qrcode('reader', {
+        formatsToSupport: [
+          Html5QrcodeSupportedFormats.QR_CODE
+        ],
+        verbose: false
+      });
+
+      await scanner.start(
+        { facingMode: 'environment' },
+        {
+          fps: 12,
+
+          qrbox: (width, height) => {
+            const size = Math.floor(
+              Math.min(width, height) * 0.72
+            );
+
+            return {
+              width: size,
+              height: size
+            };
+          }
+        },
+
+        onQRCodeScanned,
+
+        () => {
+          // Keep scanning video frames.
+        }
+      );
+
+      if (detected) {
+        await stopCamera();
+        return;
+      }
+
+      setStatus('Place QR Code inside the square');
+
+      try {
+        const capabilities =
+          scanner.getRunningTrackCapabilities();
+
+        if (capabilities.torch) {
+          document.getElementById('torchButton').hidden = false;
+        }
+
+        if (Array.isArray(capabilities.focusMode) &&
+            capabilities.focusMode.includes('continuous')) {
+
+          await scanner.applyVideoConstraints({
+            advanced: [{ focusMode: 'continuous' }]
+          });
+        }
+
+      } catch (error) {}
+
+    } catch (error) {
+
+      setStatus(
+        'Camera could not open. Check camera permission and try again.'
+      );
+
+      document.getElementById('startButton').hidden = false;
+
+    } finally {
+      starting = false;
+    }
+  }
+
+  async function stopCamera() {
+    document.getElementById('torchButton').hidden = true;
+
+    if (scanner) {
+      try {
+        await scanner.stop();
+      } catch (error) {}
+
+      try {
+        scanner.clear();
+      } catch (error) {}
+    }
+  }
+
+  async function toggleTorch() {
+    if (!scanner || detected) return;
+
+    try {
+
+      const next = !torch;
+
+      await scanner.applyVideoConstraints({
+        advanced: [{ torch: next }]
+      });
+
+      torch = next;
+
+      document.getElementById('torchButton').textContent =
+        torch ? 'Turn Torch OFF' : '🔦 Turn Torch ON';
+
+    } catch (error) {
+      setStatus('Torch is not supported on this device.');
+    }
+  }
+
+  function onQRCodeScanned(value) {
+
+    if (detected) return;
+
+    const code = String(value).trim().toUpperCase();
+
+    // Library Book Codes contain five letters or digits.
+    if (!/^[A-Z0-9]{5}$/.test(code)) {
+      setStatus('Not a valid library QR Code. Keep scanning.');
+      return;
+    }
+
+    detected = true;
+    resultCode = code;
+
+    document.getElementById('result').style.display = 'block';
+    document.getElementById('bookCode').textContent = code;
+
+    setStatus('QR Code detected successfully.');
+
+    stopCamera();
+
+    if (navigator.vibrate) {
+      navigator.vibrate(100);
+    }
+
+    if (window.opener && validParent()) {
+
+      try {
+
+        window.opener.postMessage({
+          kind: 'NPV_QR_RESULT',
+          nonce: nonce,
+          code: code
+        }, parentOrigin);
+
+        setTimeout(() => {
+          document.getElementById('returnStatus').textContent =
+            'If the app did not open automatically, copy the code and return.';
+        }, 2000);
+
+      } catch (error) {
+        showManualReturn();
+      }
+
+    } else {
+      showManualReturn();
+    }
+  }
+
+  function showManualReturn() {
+    document.getElementById('returnStatus').textContent =
+      'QR scanned. Copy this Book Code and return to the Library App.';
+  }
+
+  window.addEventListener('message', event => {
+
+    if (!validParent() ||
+        event.origin !== parentOrigin ||
+        event.source !== window.opener) {
+      return;
+    }
+
+    const message = event.data || {};
+
+    if (message.kind === 'NPV_QR_ACK' &&
+        message.nonce === nonce) {
+
+      document.getElementById('returnStatus').textContent =
+        'Book Code sent successfully.';
+
+      closeScanner();
+    }
+  });
+
+  async function copyCode() {
+    if (!resultCode) return;
+
+    try {
+
+      await navigator.clipboard.writeText(resultCode);
+
+      document.getElementById('returnStatus').textContent =
+        'Code copied. Return to Library App and paste it.';
+
+    } catch (error) {
+
+      document.getElementById('returnStatus').textContent =
+        'Please note this Book Code: ' + resultCode;
+    }
+  }
+
+  function closeScanner() {
+    stopCamera();
+
+    try {
+      window.close();
+    } catch (error) {}
+
+    setTimeout(() => {
+      if (!window.closed) {
+        document.getElementById('returnStatus').textContent =
+          'Please close this tab or switch back to Library App.';
+        setStatus('Return to your previous browser tab.');
+      }
+    }, 300);
+  }
+
+  function cancelScanner() {
+    if (window.opener && validParent()) {
+      try {
+        window.opener.postMessage({
+          kind: 'NPV_QR_CANCEL',
+          nonce: nonce
+        }, parentOrigin);
+      } catch (error) {}
+    }
+
+    closeScanner();
+  }
+
+  window.addEventListener('pagehide', () => {
+    stopCamera();
+  });
+
+  startCamera();
+
+</script>
+
+</body>
+</html>
