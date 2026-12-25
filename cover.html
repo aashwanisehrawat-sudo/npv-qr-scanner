@@ -1,0 +1,277 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<title>NPV Book Cover Camera</title>
+<style>
+*{box-sizing:border-box}body{margin:0;font-family:Arial,sans-serif;background:#12211c;color:white;text-align:center}
+main{max-width:560px;margin:auto;padding:14px}
+h1{font-size:22px;margin:9px 0}p{line-height:1.4;margin:10px 0}
+#stage{position:relative;width:100%;margin:12px auto;overflow:hidden;border-radius:14px;background:#08120e;aspect-ratio:3/4}
+video{width:100%;height:100%;object-fit:contain;display:block}
+#guide{position:absolute;border:3px dashed #dceee5;border-radius:7px;box-shadow:0 0 0 300px #0003;pointer-events:none}
+#guide.detected{border-style:solid;border-color:#7cf3ae;box-shadow:0 0 0 300px #0003}
+#preview{max-width:100%;max-height:65vh;border-radius:12px;background:white;object-fit:contain}
+.row{display:flex;justify-content:center;gap:8px;flex-wrap:wrap;margin:14px 0}
+button{border:0;border-radius:11px;background:#dceee5;color:#17483e;font-size:16px;font-weight:bold;padding:13px 16px;cursor:pointer}
+button.primary{background:#3a996b;color:white}
+button:disabled{opacity:.5;cursor:default}
+#status{color:#dbebdf;min-height:40px;font-size:14px}
+#autoRow{font-size:14px;display:flex;gap:15px;align-items:center;justify-content:center;flex-wrap:wrap}
+#autoRow select{padding:7px;border-radius:7px;font-size:14px}
+[hidden]{display:none!important}
+</style>
+</head>
+<body>
+<main>
+  <h1>Capture Book Cover</h1>
+  <div id="cameraPanel">
+    <p>Fit all four edges of the book inside the guide.</p>
+    <div id="stage">
+      <video id="video" autoplay playsinline muted></video>
+      <div id="guide"></div>
+    </div>
+    <div id="autoRow">
+      <label><input id="auto" type="checkbox" checked> Auto Capture</label>
+      <label>Book shape
+        <select id="shape">
+          <option value="0.74">Portrait</option>
+          <option value="1.35">Landscape</option>
+          <option value="1">Square</option>
+        </select>
+      </label>
+    </div>
+    <div class="row">
+      <button onclick="cancel()">Cancel</button>
+      <button id="start" onclick="startCamera()" hidden>Open Camera</button>
+      <button id="capture" class="primary" onclick="capturePhoto()" disabled>Capture</button>
+    </div>
+  </div>
+  <div id="reviewPanel" hidden>
+    <img id="preview" alt="Captured front cover">
+    <p>Check that the book title is clear.</p>
+    <div class="row">
+      <button onclick="cancel()">Cancel</button>
+      <button id="retake" onclick="retake()">Retake</button>
+      <button id="save" class="primary" onclick="savePhoto()">Save Photo</button>
+    </div>
+  </div>
+  <p id="status" role="status" aria-live="polite">Opening camera...</p>
+  <canvas id="analysis" hidden></canvas>
+  <canvas id="output" hidden></canvas>
+</main>
+<script>
+'use strict';
+const $=id=>document.getElementById(id);
+const video=$('video'),stage=$('stage'),guide=$('guide');
+const analysis=$('analysis'),output=$('output');
+const ac=analysis.getContext('2d',{willReadFrequently:true});
+const oc=output.getContext('2d');
+const hash=new URLSearchParams(location.hash.slice(1));
+const nonce=hash.get('nonce')||'';
+let origin='';
+try {
+  const u=new URL(hash.get('origin')||'');
+  if(u.protocol==='https:'&&
+     (u.hostname==='script.google.com'||u.hostname.endsWith('.googleusercontent.com'))&&
+     u.origin===hash.get('origin')) origin=u.origin;
+} catch(e){}
+const linked=!!(window.opener&&origin&&/^[a-f0-9]{32}$/i.test(nonce));
+const MAX=350000;
+let stream=null,timer=null,photo='',starting=false,sending=false,closed=false;
+let cameraGeneration=0;
+let history=[],lastRect=null,ackTimer=null;
+
+function status(text){$('status').textContent=text;}
+function stopCamera(){
+  clearInterval(timer);timer=null;
+  if(stream)stream.getTracks().forEach(t=>t.stop());
+  stream=null;video.srcObject=null;
+  $('capture').disabled=true;
+  guide.classList.remove('detected');
+  history=[];lastRect=null;
+}
+function frameGeometry(w,h,ratio){
+  const bw=Math.min(w*.82,h*.82*ratio),bh=bw/ratio;
+  return {left:(w-bw)/2,top:(h-bh)/2,right:(w+bw)/2,bottom:(h+bh)/2};
+}
+function frame(w,h){return frameGeometry(w,h,Number($('shape').value));}
+function updateGuide(){
+  if(!video.videoWidth||!video.videoHeight)return;
+  const w=video.videoWidth,h=video.videoHeight;
+  stage.style.aspectRatio=w+'/'+h;
+  stage.style.maxWidth=Math.min(480,Math.max(180,window.innerHeight*.61*w/h))+'px';
+  const r=frame(w,h);
+  guide.style.left=(r.left/w*100)+'%';
+  guide.style.top=(r.top/h*100)+'%';
+  guide.style.width=((r.right-r.left)/w*100)+'%';
+  guide.style.height=((r.bottom-r.top)/h*100)+'%';
+}
+async function startCamera(){
+  if(starting||closed)return;
+  const generation=++cameraGeneration;
+  starting=true;stopCamera();
+  $('start').hidden=true;
+  $('cameraPanel').hidden=false;$('reviewPanel').hidden=true;
+  status('Opening camera...');
+  try {
+    if(!navigator.mediaDevices?.getUserMedia)throw new Error('Camera unavailable in this browser.');
+    const next=await navigator.mediaDevices.getUserMedia({
+      audio:false,video:{facingMode:{ideal:'environment'},width:{ideal:1280},height:{ideal:960}}
+    });
+    if(closed||generation!==cameraGeneration){next.getTracks().forEach(t=>t.stop());return;}
+    stream=next;
+    video.srcObject=stream;
+    await video.play();
+    if(closed||generation!==cameraGeneration)return;
+    updateGuide();
+    $('capture').disabled=false;
+    status('Align the cover. Auto capture will start when the edges are detected.');
+    timer=setInterval(checkFrame,260);
+  }catch(e){
+    stopCamera();
+    if(!closed){
+      $('start').hidden=false;
+      status('Cannot open camera. Allow camera permission and try Open Camera again.');
+    }
+  }finally{starting=false;}
+}
+
+// Lightweight edge detection near the rectangular guide.
+// No external computer-vision library or upload is needed.
+function locateEdges(gray,w,h,r){
+  const at=(x,y)=>gray[y*w+x];
+  const band=Math.max(4,Math.round(Math.min(w,h)*.055));
+  const horizontal=(y,l,rr)=>{
+    let strong=0,n=0,total=0;
+    for(let x=Math.ceil(l);x<=Math.floor(rr);x+=2){
+      const g=Math.abs(at(x,y+2)-at(x,y-2));
+      strong+=g>=24?1:0;total+=Math.min(g,100);n++;
+    }
+    return {coverage:n?strong/n:0,score:n?total/n:0};
+  };
+  const vertical=(x,t,b)=>{
+    let strong=0,n=0,total=0;
+    for(let y=Math.ceil(t);y<=Math.floor(b);y+=2){
+      const g=Math.abs(at(x+2,y)-at(x-2,y));
+      strong+=g>=24?1:0;total+=Math.min(g,100);n++;
+    }
+    return {coverage:n?strong/n:0,score:n?total/n:0};
+  };
+  const best=(target,max,fn)=>{
+    let winner=null;
+    for(let i=Math.max(2,Math.round(target)-band);i<=Math.min(max-3,Math.round(target)+band);i++){
+      const m=fn(i);
+      const score=m.score+m.coverage*45;
+      if(!winner||score>winner.score)winner={pos:i,score,coverage:m.coverage};
+    }
+    return winner&&winner.coverage>=.43&&winner.score>=36?winner.pos:null;
+  };
+  const insetX=(r.right-r.left)*.15,insetY=(r.bottom-r.top)*.15;
+  const l=best(r.left,w,x=>vertical(x,r.top+insetY,r.bottom-insetY));
+  const rr=best(r.right,w,x=>vertical(x,r.top+insetY,r.bottom-insetY));
+  const t=best(r.top,h,y=>horizontal(y,r.left+insetX,r.right-insetX));
+  const b=best(r.bottom,h,y=>horizontal(y,r.left+insetX,r.right-insetX));
+  if([l,rr,t,b].some(x=>x===null)||rr-l<w*.25||b-t<h*.25)return null;
+  const targetRatio=(r.right-r.left)/(r.bottom-r.top);
+  if(Math.abs(((rr-l)/(b-t))/targetRatio-1)>.24)return null;
+  return {left:l/w,top:t/h,right:rr/w,bottom:b/h};
+}
+function checkFrame(){
+  if(!stream||!video.videoWidth||video.readyState<2||$('reviewPanel').hidden===false)return;
+  if(!$('auto').checked){
+    history=[];lastRect=null;guide.classList.remove('detected');
+    status('Manual capture: align the book and tap Capture.');
+    return;
+  }
+  const w=192,h=Math.max(64,Math.round(w*video.videoHeight/video.videoWidth));
+  if(analysis.width!==w||analysis.height!==h){analysis.width=w;analysis.height=h;}
+  ac.drawImage(video,0,0,w,h);
+  const rgba=ac.getImageData(0,0,w,h).data;
+  const gray=new Uint8Array(w*h);
+  for(let i=0;i<gray.length;i++)gray[i]=(rgba[i*4]*77+rgba[i*4+1]*150+rgba[i*4+2]*29)>>8;
+  const r=locateEdges(gray,w,h,frame(w,h));
+  if(!r){history=[];lastRect=null;guide.classList.remove('detected');status('Fit all four book edges inside the guide, or tap Capture.');return;}
+  const stable=lastRect&&['left','top','right','bottom'].every(k=>Math.abs(r[k]-lastRect[k])<.026);
+  history=stable?history.concat([r]):[r];lastRect=r;
+  guide.classList.add('detected');
+  status('Cover detected — hold still...');
+  if(history.length>=4)capturePhoto(r);
+}
+function capturePhoto(rect){
+  if(!stream||!video.videoWidth||video.readyState<2)return;
+  const w=video.videoWidth,h=video.videoHeight;
+  const f=frame(w,h);
+  let crop=rect?{
+    left:Math.max(0,rect.left*w-3),top:Math.max(0,rect.top*h-3),
+    right:Math.min(w,rect.right*w+3),bottom:Math.min(h,rect.bottom*h+3)
+  }:f;
+  const cw=crop.right-crop.left,ch=crop.bottom-crop.top;
+  let scale=Math.min(1,800/Math.max(cw,ch)),quality=.82,data='';
+  for(let attempt=0;attempt<7;attempt++){
+    output.width=Math.max(1,Math.round(cw*scale));
+    output.height=Math.max(1,Math.round(ch*scale));
+    oc.drawImage(video,crop.left,crop.top,cw,ch,0,0,output.width,output.height);
+    data=output.toDataURL('image/jpeg',quality);
+    if(data.length<=Math.ceil(MAX/3)*4+23)break;
+    scale*=.82;quality=Math.max(.55,quality-.06);
+  }
+  if(!data.startsWith('data:image/jpeg;base64,')||data.length>Math.ceil(MAX/3)*4+23){
+    status('Photo too large. Please try again.');return;
+  }
+  photo=data;
+  stopCamera();
+  $('preview').src=photo;
+  $('cameraPanel').hidden=true;
+  $('reviewPanel').hidden=false;
+  $('save').disabled=!linked;
+  $('retake').disabled=false;
+  status(linked?'Photo ready. Save or retake.':'Preview only. Open this camera from the Library app to save.');
+}
+function retake(){
+  if(sending)return;
+  photo='';$('preview').removeAttribute('src');
+  startCamera();
+}
+function savePhoto(){
+  if(!linked||!photo||sending||closed)return;
+  sending=true;$('save').disabled=true;$('retake').disabled=true;
+  status('Sending photo to Library app...');
+  try{
+    window.opener.postMessage({kind:'NPV_COVER_RESULT',nonce,data:photo},origin);
+    ackTimer=setTimeout(()=>{
+      sending=false;$('save').disabled=false;$('retake').disabled=false;
+      status('No response. Return to the Library app or try Save Photo again.');
+    },4500);
+  }catch(e){
+    sending=false;$('save').disabled=false;$('retake').disabled=false;
+    status('Could not send photo. Open camera from Library app again.');
+  }
+}
+window.addEventListener('message',event=>{
+  if(!linked||event.origin!==origin||event.source!==window.opener)return;
+  const m=event.data||{};
+  if(m.kind!=='NPV_COVER_ACK'||m.nonce!==nonce||!sending)return;
+  clearTimeout(ackTimer);closed=true;stopCamera();
+  photo='';$('preview').removeAttribute('src');
+  status('Photo received. Return to Library app.');
+  window.close();
+});
+function cancel(){
+  closed=true;cameraGeneration++;clearTimeout(ackTimer);stopCamera();
+  photo='';$('preview').removeAttribute('src');
+  if(linked)try{window.opener.postMessage({kind:'NPV_COVER_CANCEL',nonce},origin);}catch(e){}
+  window.close();
+  $('cameraPanel').hidden=true;$('reviewPanel').hidden=true;
+  status('Cancelled. Return to the Library app.');
+}
+$('shape').addEventListener('change',()=>{history=[];lastRect=null;updateGuide();});
+$('auto').addEventListener('change',()=>{history=[];lastRect=null;});
+video.addEventListener('resize',()=>{history=[];lastRect=null;updateGuide();});
+window.addEventListener('resize',updateGuide);
+window.addEventListener('pagehide',()=>{closed=true;cameraGeneration++;stopCamera();});
+startCamera();
+</script>
+</body>
+</html>
